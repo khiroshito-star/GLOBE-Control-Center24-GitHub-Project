@@ -1,0 +1,125 @@
+name: Build GLOBE APK from zip
+
+on:
+  push:
+    paths:
+      - "GLOBE-Control-Center24-GitHub-Project.zip"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unzip the project
+        run: |
+          zip_file="GLOBE-Control-Center24-GitHub-Project.zip"
+          if [ ! -f "$zip_file" ]; then
+            echo "::error::$zip_file is not in the top folder of the repository."
+            ls -la
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/src"
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "$zip_file" -d "$RUNNER_TEMP/src"
+          settings=$(find "$RUNNER_TEMP/src" \( -name settings.gradle.kts -o -name settings.gradle \) | head -n 1)
+          if [ -z "$settings" ]; then
+            echo "::error::settings.gradle is not inside the zip."
+            exit 1
+          fi
+          echo "PROJECT=$(dirname "$settings")" >> "$GITHUB_ENV"
+
+      - name: Maven Central mirror (avoids HTTP 429)
+        run: |
+          cat > "$RUNNER_TEMP/mirror.init.gradle" <<'INIT'
+          beforeSettings { settings ->
+            def mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+            settings.pluginManagement.repositories {
+              maven {
+                url = uri(mirror)
+                content { excludeGroupByRegex("com\\.android.*|com\\.google\\.android.*|androidx.*") }
+              }
+            }
+            settings.dependencyResolutionManagement.repositories {
+              maven {
+                url = uri(mirror)
+                content { excludeGroupByRegex("com\\.android.*|com\\.google\\.android.*|androidx.*") }
+              }
+            }
+          }
+          INIT
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Accept Android SDK licenses
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+          cache-disabled: true
+
+      - name: Build debug APK (retries only on network errors)
+        run: |
+          opts="-Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=10 -Dorg.gradle.internal.repository.initial.backoff=2000"
+          for attempt in 1 2 3; do
+            echo "::group::Build attempt $attempt"
+            if gradle -I "$RUNNER_TEMP/mirror.init.gradle" -p "$PROJECT" :app:assembleDebug --no-daemon --stacktrace $opts > "$RUNNER_TEMP/build.log" 2>&1; then
+              cat "$RUNNER_TEMP/build.log" | tail -n 40
+              echo "::endgroup::"
+              exit 0
+            fi
+            cat "$RUNNER_TEMP/build.log"
+            echo "::endgroup::"
+            {
+              echo "### Build failed (attempt $attempt)"
+              echo '```'
+              grep -E "^e: |error:|What went wrong" -A3 "$RUNNER_TEMP/build.log" | head -n 60
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if grep -qE "429|Too Many Requests|timed out|Could not resolve|Connection reset|Read timed out" "$RUNNER_TEMP/build.log"; then
+              echo "Network problem, retrying..."
+              sleep $((attempt * 30))
+            else
+              echo "::error::Real build error (not network). See the Summary page."
+              exit 1
+            fi
+          done
+          echo "::error::Network kept failing 3 times."
+          exit 1
+
+      - name: Collect the APK
+        run: |
+          mkdir -p output
+          cp "$PROJECT/app/build/outputs/apk/debug/app-debug.apk" output/GLOBE-ControlCenter.apk
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GLOBE-ControlCenter-APK
+          path: output/GLOBE-ControlCenter.apk
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
